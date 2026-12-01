@@ -1,0 +1,10 @@
+"""Entry point for `python3 -m everfeld`."""
+
+from __future__ import annotations
+
+import sys
+
+from everfeld.cli import main
+
+if __name__ == "__main__":
+    raise SystemExit(main(sys.argv[1:]))

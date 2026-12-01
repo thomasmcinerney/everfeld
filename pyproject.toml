@@ -1,0 +1,21 @@
+[build-system]
+requires = ["setuptools>=61.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "everfeld"
+version = "0.1.0"
+description = "Offline high-rate 2D MMORPG and simulated private-server community engine"
+readme = "README.md"
+license = { text = "MIT" }
+requires-python = ">=3.9"
+authors = [
+    { name = "Thomas McInerney" }
+]
+dependencies = []
+
+[project.scripts]
+everfeld = "everfeld.cli:main"
+
+[tool.setuptools.packages.find]
+include = ["everfeld*"]
