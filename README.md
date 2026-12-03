@@ -1,115 +1,63 @@
 # Everfeld
 
-Everfeld is a standalone headless Python and SQLite server engine for an offline
-high-rate (`255/120`, `100x` experience, `20x` drops) 2D MMORPG populated by a
-simulated private-server community. Every resident—simulated or human—acts through
-the same tick-based map server, and simulated players are held to a strict realism
-model: no off-screen awareness, no hidden monster HP reads, no global market
-summaries in pricing, and human-shaped reaction timing, click scatter, schedules,
-and habits.
+**Everfeld** is a deterministic, pure-Python 2D fantasy RPG world simulation and autonomous resident community engine. It models an interconnected shard of zones, instanced dungeons, tactical combat, tradeskills, faction quests, guilds, conservation-checked gold economics, and human-like simulated players whose perception is strictly bounded by line-of-sight `ScreenSnapshot` viewports and sensorimotor reaction latencies.
 
-## Capabilities
+Zero external runtime dependencies are required beyond the Python standard library (`>= 3.9`, `sqlite3`, `unittest`).
 
-- **High-rate `255/120` mechanics (`everfeld/stats.py`, `everfeld/items.py`)**:
-  - Exact nonlinear stat step costs (`7,141` normal / `7,193` ascended points at
-    base level `255`; raising a single stat to `255` costs `3,608`, leaving two
-    maxed stats deliberately out of reach).
-  - Measured build breakpoints: instant variable cast at `150` total DEX, `196`
-    attack speed cap, uneven status immunity stops (`100` VIT for stun/poison/silence/bleed,
-    `100` INT for sleep, `255` LUK for curse, `VIT+INT >= 200` pairs for blind, and
-    slotted `Frostward Card` for freeze).
-  - Element × weapon-size damage matrices, slotted cards, and risky `+1..+10`
-    refining above `+4`.
-- **People, not bots (`everfeld/person.py`, `everfeld/knowledge.py`, `everfeld/hands.py`)**:
-  - Occupation-driven weekly availability, time zones, network latency profiles,
-    16 continuous traits, mood/tilt, and per-class PvE/PvP skill curves that grow
-    against real resistance and decay with absence.
-  - Decentralized street pricing (`ask_price`) across five temperaments (`undercut`,
-    `round`, `stubborn`, `panic`, `joke`) driven purely by personal `PriceBelief`
-    and stalls physically seen on Haven's Vending Street.
-  - Human input model with right-skewed reaction delays (`>= 180ms` + ping),
-    attention states (`focused`, `relaxed`, `distracted`, `away`), click scatter,
-    corpse over-swings, and QWERTY-adjacency chat typos.
-- **2D map world & SQLite telemetry (`everfeld/world.py`, `everfeld/activities.py`, `everfeld/store.py`)**:
-  - Five connected maps (`haven` `72x44` town with Vending Street and named service
-    NPCs, `sunmeadow`, `cinder_cavern`, `abyssal_keep`, and `pvp_arena`) with
-    Bresenham wall occlusion, bounded BFS pathfinding, loot-ownership timers, MVP
-    boss respawns, and 24/7 autotrade merchant stalls.
-- **Automated Realism & Anti-Tell Gate (`everfeld/gate.py`)**:
-  - Enforces population census checks (`X01`, `B01`–`B08`) alongside anti-bot-tell
-    and conservation checks (`T01`–`T06`).
+---
 
-## Requirements
+## Architecture Overview
 
-- Python 3.9 or newer (standard library and `sqlite3` only; compatible with `pytest`
-  and `python3 -m unittest`).
+| Module | Responsibility |
+| :--- | :--- |
+| `everfeld/stats.py` | Character attributes (`strength`, `agility`, `vitality`, `intellect`, `dexterity`, `spirit`), level `1..100` & mastery `1..50` curves, elemental matrix, status resistances, and build archetypes |
+| `everfeld/skills.py` | Class abilities across `recruit`, `warrior`, `mage`, `ranger`, `cleric`, `rogue`, and `artisan`, resource costs, cooldowns, combo windows, active auras, and circular/line/cone AoE footprints |
+| `everfeld/items.py` | Equipment, consumables, materials, trophies, rune socketing, durability wear & repair, and blacksmith forge tempering (`+0` to `+10`) |
+| `everfeld/crafting.py` | Gathering professions (`mining`, `herbalism`) and station crafting (`blacksmithing`, `alchemy`, `runecraft`, `cooking`), quality rolls (`standard`, `fine`, `masterwork`), and equipment salvage |
+| `everfeld/world.py` | Eight interconnected 2D tile maps (`haven`, `sunmeadow`, `whisperwood`, `cinder_cavern`, `frostpeak_pass`, `sunken_crypt`, `abyssal_keep`, `training_grounds`), Bresenham line-of-sight, terrain-weighted A* pathfinding, portals, resource nodes, and `ScreenSnapshot` |
+| `everfeld/combat.py` | Tick-based combat resolution, accuracy/evasion, glancing & critical hits, threat tables, crowd control diminishing returns, damage-over-time ticking, monster AI leashing/kiting, and party reward sharing |
+| `everfeld/quests.py` | Multi-step quest chains, repeatable commissions, faction standings (`haven_guard`, `merchant_league`, `iron_forge`, `wardens_circle`), and reputation merchant/forge discounts |
+| `everfeld/dungeons.py` | Seeded procedural dungeon generator (`ember_vault`, `glacial_sanctum`, `sunken_catacombs`, `abyssal_spire`), room-corridor connectivity, floor traps & disarm rolls, lever-locked boss chambers, shrines, chests, and multi-phase boss encounters |
+| `everfeld/guilds.py` | Cooperative 5-player parties (`round_robin` / `need_before_greed` loot) and persistent guilds with ranks, treasury & item vault withdrawal limits, supply projects, and daily hall upkeep |
+| `everfeld/economy.py` | Conservation-verified `GoldLedger` across all mints & sinks, `TownBank` vaults, atomic two-party `TradeEscrow`, and player-run stalls along Haven's Market Row |
+| `everfeld/knowledge.py` | Subjective `PriceBelief` formation, isolated `ask_price(belief, temperament, rng)` pricing across 5 seller temperaments, zone hazard impressions, remembered resource spots, and peer trust |
+| `everfeld/hands.py` | Shifted log-normal human reaction latencies (`>= 180ms` floor), Markov attention drift, pointer scatter, post-kill extra swings, WPM chat typing with QWERTY typos, and hard minor chat safety filtering |
+| `everfeld/person.py` | Simulated human `Person` profiles, circadian weekday/weekend schedules, network ping regions, 16 personality traits, main/alt `CharacterRecord` rosters, and absence rust |
+| `everfeld/activities.py` | Autonomous resident state machines (`hunting`, `gathering`, `crafting_run`, `market_browsing`, `town_upkeep`, `dungeon_delve`, `social_idle`) operating exclusively through `ScreenSnapshot` and `HandController` |
+| `everfeld/store.py` | `WorldDatabase` SQLite persistence, WAL telemetry tables, analytical queries, and JSON world checkpoints |
+| `everfeld/sim.py` | `WorldSimulation` tick/hour/day loop, circadian logins/logouts, offline Market Row stalls, party matchmaking, and sovereign human-player avatar hooks |
+| `everfeld/gate.py` | 16-check automated QA gate verifying safety (`X01`), anti-tells (`T01`–`T06`), behavioral realism (`B01`–`B07`), gold conservation (`E01`), and dungeon connectivity (`D01`) |
+| `everfeld/cli.py` | Command-line batch inspection interface (`sim`, `gate`, `market`, `roster`, `zones`, `dungeons`, `mechanics`) |
 
-## Quick start
+---
 
-Run the automated test suite:
+## Quick Start
 
-```sh
+Run the full unit test suite:
+
+```bash
 python3 -m unittest discover -s tests -v
 ```
 
-Run the full population and anti-bot-tell QA gate:
+Run the 16-check realism, safety, and economy conservation gate:
 
-```sh
-python3 -m everfeld gate --people 60 --ticks 180 --seed 42
+```bash
+python3 -m everfeld gate
 ```
 
-Simulate a session window and inspect batch summary, autotrade stalls, or individual
-residents:
+Run a multi-day world simulation or inspect subsystems:
 
-```sh
-python3 -m everfeld sim --people 60 --ticks 180 --seed 42
-python3 -m everfeld vending --people 60 --ticks 120 --seed 42
-python3 -m everfeld person 0 --seed 42
-python3 -m everfeld breakpoints
+```bash
+python3 -m everfeld sim --seed 42 --pop 48 --days 3
+python3 -m everfeld market --seed 42 --hours 24
+python3 -m everfeld roster --seed 42 --hours 24 --limit 10
+python3 -m everfeld zones
+python3 -m everfeld dungeons --difficulty heroic
+python3 -m everfeld mechanics --char-class mage --level 60 --mastery 30
 ```
 
-## Current limitations
-
-- No interactive terminal UI, live map visualizer, or resident CLI client is
-  implemented yet; all inspection is currently batch CLI/JSON output.
-- Personal-space discomfort (`elbowroom`) around town arrival pads, service NPCs,
-  and filled Vending Street lanes uses basic random spacing rather than a unified
-  discomfort formula.
-- `pvp_arena` is wired as a `noteleport` room off Haven, but PvP combat styles,
-  lounger/sitter manners, chase-reach timeouts, and revenge hunts are not yet
-  implemented.
-- Guild charters, Castle Siege battles, party matchmaking, multi-client support
-  pairs, and dynamic gear-refining progression are not yet implemented.
-
-## Project layout
-
-```text
-everfeld/
-├── LICENSE
-├── README.md
-├── pyproject.toml
-├── everfeld/
-│   ├── __init__.py
-│   ├── __main__.py
-│   ├── activities.py    # Moment-to-moment Hunt, Restock, Vend, Browse, and TownLife loops
-│   ├── cli.py           # Batch CLI entry points (sim, gate, vending, person, breakpoints)
-│   ├── gate.py          # RealismGate (X01, B01-B08 census + T01-T06 anti-tell checks)
-│   ├── hands.py         # Skewed reaction timing, click scatter, corpse swings, QWERTY typos
-│   ├── items.py         # Equipment, consumables, monster cards, worth floor, and Inventory
-│   ├── knowledge.py     # Subjective KnowledgeStore, PriceBelief, and 5-temperament ask_price
-│   ├── person.py        # Occupations, schedules, ping, traits, skill curves, and characters
-│   ├── sim.py           # WorldSimulation tick loop, schedules, and zeny conservation ledger
-│   ├── stats.py         # 255/120 stat budgets, 196 ASPD, 150 DEX cast, immunity breakpoints
-│   ├── store.py         # SQLite persistence for population, presence censuses, and logs
-│   └── world.py         # 2D maps, portals, NPCs, Bresenham occlusion, spawns, and ScreenSnapshot
-└── tests/
-    ├── test_gate_and_cli.py
-    ├── test_hands_and_tells.py
-    ├── test_pricing_and_knowledge.py
-    ├── test_stats_and_breakpoints.py
-    └── test_world_and_combat.py
-```
+---
 
 ## License
 
-MIT. See [LICENSE](LICENSE).
+MIT License — Copyright (c) 2026 Thomas McInerney.

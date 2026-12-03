@@ -4,8 +4,8 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "everfeld"
-version = "0.1.0"
-description = "Offline high-rate 2D MMORPG and simulated private-server community engine"
+version = "0.2.0"
+description = "Deterministic 2D fantasy RPG world simulation and autonomous resident community engine"
 readme = "README.md"
 license = { text = "MIT" }
 requires-python = ">=3.9"

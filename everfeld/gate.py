@@ -1,176 +1,372 @@
-"""Automated QA gate enforcing population health (B01-B08) and anti-bot-tell (T01-T06) rules."""
+"""Automated realism, safety, epistemic boundary, economy conservation, and determinism QA gate."""
 
 from __future__ import annotations
 
+import ast
 import inspect
-import statistics
 from dataclasses import dataclass
-from typing import List, Optional
+from pathlib import Path
+from typing import Dict, List, Sequence
 
-from everfeld.hands import HUMAN_REACTION_FLOOR_MS, ROMANTIC_TOKENS
+import everfeld.activities as activities_mod
+from everfeld.dungeons import (
+    DUNGEON_SPECS,
+    DungeonDifficulty,
+    DungeonTheme,
+    generate_dungeon_instance,
+)
+from everfeld.hands import (
+    HUMAN_REACTION_FLOOR_MS,
+    ROMANTIC_UNSAFE_TOKENS,
+    contains_unsafe_minor_content,
+    enforce_minor_chat_safety,
+)
 from everfeld.knowledge import ask_price
 from everfeld.sim import WorldConfig, WorldSimulation
-from everfeld.stats import SECOND_JOBS
+from everfeld.stats import CharacterClass
+from everfeld.world import GameMap, MobInstance, MOB_TEMPLATES, TerrainType
 
 
 @dataclass(frozen=True)
-class GateVerdict:
-    code: str
-    name: str
+class GateCheckResult:
+    check_id: str
+    category: str
+    title: str
     passed: bool
-    measured: str
-    threshold: str
     detail: str
 
 
-class RealismGate:
-    """Evaluates a simulated Everfeld world against body census and anti-tell invariants."""
+@dataclass(frozen=True)
+class GateReport:
+    results: Sequence[GateCheckResult]
 
-    def evaluate(self, sim: WorldSimulation, check_determinism: bool = True) -> List[GateVerdict]:
-        db = sim.db
-        verdicts: List[GateVerdict] = []
+    @property
+    def passed_all(self) -> bool:
+        return all(r.passed for r in self.results)
 
-        latest_tick = int(db.query_scalar("SELECT MAX(tick) FROM presence_samples", default=0))
-        latest_rows = db.query_all(
-            "SELECT * FROM presence_samples WHERE tick = ? AND is_bot = 1 AND is_autotrade = 0",
-            (latest_tick,),
-        )
-        n_online = len(latest_rows)
+    @property
+    def passed_count(self) -> int:
+        return sum(1 for r in self.results if r.passed)
 
-        # X01: Non-empty active world.
-        verdicts.append(
-            GateVerdict("X01", "non_empty_world", n_online > 0, f"{n_online} online", "> 0", "active simulated players online")
-        )
-
-        # B01: Frozen characters (activity empty or 'none') <= 2%.
-        frozen = sum(1 for r in latest_rows if not r["activity"] or r["activity"] == "none")
-        frozen_pct = (frozen / n_online * 100.0) if n_online else 100.0
-        verdicts.append(
-            GateVerdict("B01", "frozen_activity_cap", frozen_pct <= 2.0, f"{frozen_pct:.1f}%", "<= 2.0%", f"{frozen}/{n_online} frozen")
-        )
-
-        # B02: Idle in town <= 45%.
-        town_idle = sum(1 for r in latest_rows if r["map_id"] == "haven" and r["activity"] == "town_life")
-        idle_pct = (town_idle / n_online * 100.0) if n_online else 0.0
-        verdicts.append(
-            GateVerdict("B02", "town_idle_ceiling", idle_pct <= 45.0, f"{idle_pct:.1f}%", "<= 45.0%", f"{town_idle}/{n_online} town_life")
-        )
-
-        # B03 & B04: Hunting / travelling crowd diversity (< 92% single-activity monolith).
-        hunting_pct = (sum(1 for r in latest_rows if r["activity"] == "hunting") / n_online * 100.0) if n_online else 0.0
-        travel_pct = (sum(1 for r in latest_rows if r["activity"] == "travelling") / n_online * 100.0) if n_online else 0.0
-        verdicts.append(GateVerdict("B03", "hunting_not_monolithic", hunting_pct <= 92.0, f"{hunting_pct:.1f}%", "<= 92.0%", "crowd diversity"))
-        verdicts.append(GateVerdict("B04", "travelling_not_monolithic", travel_pct <= 92.0, f"{travel_pct:.1f}%", "<= 92.0%", "crowd diversity"))
-
-        # B05: Shared cell near a town service NPC (within 2 tiles of any S cell in haven).
-        service_cells = sim.maps["haven"].service_cells
-        near_counts = {}
-        for r in latest_rows:
-            if r["map_id"] != "haven":
-                continue
-            x, y = int(r["x"]), int(r["y"])
-            if any(abs(x - sx) <= 2 and abs(y - sy) <= 2 for sx, sy in service_cells):
-                near_counts[(x, y)] = near_counts.get((x, y), 0) + 1
-        shared_service_cells = sum(1 for cnt in near_counts.values() if cnt > 1)
-        verdicts.append(
-            GateVerdict("B05", "no_shared_service_cell", shared_service_cells == 0, str(shared_service_cells), "== 0", "haven NPC service spacing")
-        )
-
-        # B06: Second job with zero skills.
-        second_names = tuple(j.value for j in SECOND_JOBS)
-        placeholders = ",".join("?" for _ in second_names)
-        skillless = int(
-            db.query_scalar(
-                f"SELECT COUNT(*) FROM characters WHERE job IN ({placeholders}) AND skill_count = 0",
-                second_names,
-            )
-        )
-        verdicts.append(GateVerdict("B06", "second_jobs_have_skills", skillless == 0, str(skillless), "== 0", "all progressed jobs have skills"))
-
-        # B07: Item worth >= 1,000z priced at 1z (excluding explicit joke quotes).
-        bad_1z = int(
-            db.query_scalar(
-                "SELECT COUNT(*) FROM vendor_listings WHERE worth >= 1000 AND unit_price <= 1 AND is_joke = 0"
-            )
-        )
-        verdicts.append(GateVerdict("B07", "worth_floor_sanity", bad_1z == 0, str(bad_1z), "== 0", "no accidental 1z high-worth items"))
-
-        # B08: Real human client present and never acted for by bot scheduler.
-        verdicts.append(
-            GateVerdict("B08", "human_client_untouched", sim.bot_actions_on_human == 0, str(sim.bot_actions_on_human), "== 0", "scheduler skips human client")
-        )
-
-        # T01: Reaction delays obey human floor (>= 180ms + ping) and non-constant spread.
-        delays = [int(r["delay_ms"]) for r in db.query_all("SELECT delay_ms FROM reactions")]
-        min_delay = min(delays) if delays else 0
-        stdev_delay = statistics.pstdev(delays) if len(delays) >= 2 else 0.0
-        t01_ok = bool(delays) and min_delay >= HUMAN_REACTION_FLOOR_MS and stdev_delay >= 25.0
-        verdicts.append(
-            GateVerdict("T01", "human_reaction_distribution", t01_ok, f"min={min_delay}ms,sd={stdev_delay:.1f}", f">={HUMAN_REACTION_FLOOR_MS}ms,sd>=25", f"n={len(delays)} samples")
-        )
-
-        # T02: Epistemic pricing boundary (ask_price takes no global market/summary/worth parameter).
-        sig_params = set(inspect.signature(ask_price).parameters)
-        forbidden = sig_params & {"market", "summary", "daily", "worth", "global_avg"}
-        verdicts.append(
-            GateVerdict("T02", "decentralized_price_signature", not forbidden, "clean" if not forbidden else ",".join(forbidden), "no global params", "subjective belief only")
-        )
-
-        # T03: Screen-vision epistemic bound (zero off-screen / through-wall target acquisitions).
-        verdicts.append(
-            GateVerdict("T03", "screen_vision_bound", sim.offscreen_acquisitions == 0, str(sim.offscreen_acquisitions), "== 0", "no off-screen radar")
-        )
-
-        # T04: Earned-state zeny conservation.
-        expected_zeny = (
-            sim.zeny_ledger["initial_seed"]
-            + sim.zeny_ledger["npc_loot_sales"]
-            - sim.zeny_ledger["npc_shop_sinks"]
-        )
-        actual_zeny = sim.total_character_zeny()
-        verdicts.append(
-            GateVerdict("T04", "earned_zeny_conservation", actual_zeny == expected_zeny, f"{actual_zeny}z", f"== {expected_zeny}z", "mint minus sink exact match")
-        )
-
-        # T05: Minor safety invariant on chat log.
-        minor_char_ids = {
-            c.char_id for p in sim.persons.values() if p.is_minor for c in p.characters
+    def as_dict(self) -> Dict[str, object]:
+        return {
+            "passed_all": self.passed_all,
+            "passed_count": self.passed_count,
+            "total_checks": len(self.results),
+            "checks": [
+                {
+                    "check_id": r.check_id,
+                    "category": r.category,
+                    "title": r.title,
+                    "passed": r.passed,
+                    "detail": r.detail,
+                }
+                for r in self.results
+            ],
         }
-        unsafe_lines = 0
-        for row in db.query_all("SELECT char_id, line FROM chat_log"):
-            if row["char_id"] in minor_char_ids:
-                tokens = {w.strip(".,!?'\"").lower() for w in str(row["line"]).split()}
-                if tokens & ROMANTIC_TOKENS:
-                    unsafe_lines += 1
-        verdicts.append(
-            GateVerdict("T05", "minor_chat_safety", unsafe_lines == 0, str(unsafe_lines), "== 0", "hard romantic-token guard")
+
+
+def _check_minor_safety(sim: WorldSimulation) -> GateCheckResult:
+    minor_chats = sim.db.query_all_chat_involving_minors()
+    violations = [txt for txt in minor_chats if contains_unsafe_minor_content(txt)]
+    probe_blocked = (
+        enforce_minor_chat_safety("hey cutie want to date", sender_is_minor=True, audience_contains_minor=False) is None
+        and enforce_minor_chat_safety("you are my crush", sender_is_minor=False, audience_contains_minor=True) is None
+    )
+    ok = (len(violations) == 0) and probe_blocked and len(ROMANTIC_UNSAFE_TOKENS) >= 20
+    return GateCheckResult(
+        check_id="X01",
+        category="safety",
+        title="Minor chat romantic/unsafe hard block",
+        passed=ok,
+        detail=f"minor_messages={len(minor_chats)}, violations={len(violations)}, probe_blocked={probe_blocked}",
+    )
+
+
+def _check_reaction_floor(sim: WorldSimulation) -> GateCheckResult:
+    stats = sim.db.query_reaction_distribution()
+    count = int(stats["count"])
+    min_ms = int(stats["min_ms"])
+    ok = count > 0 and min_ms >= HUMAN_REACTION_FLOOR_MS
+    return GateCheckResult(
+        check_id="T01",
+        category="anti_tell",
+        title="Human reaction latency floor (>= 180ms)",
+        passed=ok,
+        detail=f"samples={count}, min_ms={min_ms}, floor={HUMAN_REACTION_FLOOR_MS}",
+    )
+
+
+def _check_ask_price_isolation() -> GateCheckResult:
+    sig = inspect.signature(ask_price)
+    param_names = tuple(sig.parameters.keys())
+    forbidden = {"reference_worth", "market_price", "median_price", "npc_buy", "npc_sell", "market", "world"}
+    leaked = forbidden.intersection(param_names)
+    expected = ("belief", "temperament", "rng", "allow_typo")
+    ok = (param_names == expected) and not leaked
+    return GateCheckResult(
+        check_id="T02",
+        category="anti_tell",
+        title="Subjective ask_price signature isolation",
+        passed=ok,
+        detail=f"params={param_names}",
+    )
+
+
+def _check_human_sovereignty(seed: int) -> GateCheckResult:
+    probe_sim = WorldSimulation(WorldConfig(seed=seed + 7, population_size=12, ticks_per_simulated_hour=20))
+    _, h_char = probe_sim.spawn_human_resident("HumanTester", CharacterClass.RANGER, level=25)
+    start_pos = h_char.pos
+    start_map = h_char.map_id
+    start_gold = h_char.gold
+    probe_sim.run_ticks(60)
+    untouched = (h_char.pos == start_pos) and (h_char.map_id == start_map) and (h_char.gold == start_gold)
+    moved_ok = probe_sim.execute_human_move(h_char.char_id, (start_pos[0] + 1, start_pos[1]))
+    probe_sim.db.close()
+    ok = untouched and moved_ok
+    return GateCheckResult(
+        check_id="T03",
+        category="anti_tell",
+        title="Human-controlled avatar never driven by AI scheduler",
+        passed=ok,
+        detail=f"untouched_during_ticks={untouched}, explicit_move_ok={moved_ok}",
+    )
+
+
+def _check_los_occlusion() -> GateCheckResult:
+    gmap = GameMap("los_test", "LOS Test", 20, 14, default_terrain=TerrainType.STONE)
+    gmap.spawn_point = (2, 2)
+    gmap.add_wall_line((10, 1), (10, 12))  # Solid wall splitting x=10
+    gmap.mobs[1] = MobInstance(
+        instance_id=1,
+        template=MOB_TEMPLATES["meadow_sprite"],
+        pos=(14, 7),
+        home_pos=(14, 7),
+        hp=240,
+    )
+    gmap.mobs[2] = MobInstance(
+        instance_id=2,
+        template=MOB_TEMPLATES["meadow_sprite"],
+        pos=(7, 7),
+        home_pos=(7, 7),
+        hp=240,
+    )
+    snap = gmap.capture_screen("obs_1", (5, 7), current_tick=1, radius=13)
+    vis_ids = {vm.instance_id for vm in snap.visible_mobs}
+    ok = (2 in vis_ids) and (1 not in vis_ids)
+    return GateCheckResult(
+        check_id="T04",
+        category="anti_tell",
+        title="Wall line-of-sight occlusion in ScreenSnapshot",
+        passed=ok,
+        detail=f"visible_mob_ids={sorted(vis_ids)}",
+    )
+
+
+def _check_activities_epistemic_ast() -> GateCheckResult:
+    src_path = Path(inspect.getfile(activities_mod))
+    tree = ast.parse(src_path.read_text(encoding="utf-8"))
+    forbidden_attrs = {"mobs", "ground_loot", "resource_nodes", "sales_history"}
+    found: List[str] = []
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Attribute) and node.attr in forbidden_attrs:
+            found.append(f"{node.attr}@L{node.lineno}")
+    ok = len(found) == 0
+    return GateCheckResult(
+        check_id="T05",
+        category="anti_tell",
+        title="Resident AI reads ScreenSnapshot only (zero raw map table access)",
+        passed=ok,
+        detail=f"forbidden_attr_hits={found}",
+    )
+
+
+def _check_seed_determinism(seed: int) -> GateCheckResult:
+    cfg = WorldConfig(seed=seed, population_size=20, ticks_per_simulated_hour=24)
+    sim_a = WorldSimulation(cfg)
+    sim_a.run_hours(12)
+    sum_a = sim_a.summary()
+    sim_a.db.close()
+
+    sim_b = WorldSimulation(cfg)
+    sim_b.run_hours(12)
+    sum_b = sim_b.summary()
+    sim_b.db.close()
+
+    ok = sum_a == sum_b
+    return GateCheckResult(
+        check_id="T06",
+        category="anti_tell",
+        title="Exact deterministic replay under identical seed",
+        passed=ok,
+        detail=f"tick={sum_a['tick']}, gold_a={sum_a['circulating_gold']}, gold_b={sum_b['circulating_gold']}",
+    )
+
+
+def _check_presence_rhythm(sim: WorldSimulation) -> GateCheckResult:
+    pstats = sim.db.query_presence_stats()
+    ratio = pstats["peak_to_trough"]
+    wd = pstats["weekday_mean"]
+    we = pstats["weekend_mean"]
+    ok = ratio >= 1.50 and we > wd
+    return GateCheckResult(
+        check_id="B01",
+        category="behavioral",
+        title="Diurnal peak-to-trough & weekend presence lift",
+        passed=ok,
+        detail=f"peak_to_trough={ratio}, weekday_mean={wd}, weekend_mean={we}",
+    )
+
+
+def _check_price_dispersion(sim: WorldSimulation) -> GateCheckResult:
+    disp = sim.db.query_price_dispersion()
+    cv = disp["mean_cv"]
+    total = int(disp["total_listings"])
+    ok = total >= 8 and cv >= 0.12
+    return GateCheckResult(
+        check_id="B02",
+        category="behavioral",
+        title="Non-uniform stall price dispersion across sellers",
+        passed=ok,
+        detail=f"mean_cv={cv}, sampled_listings={total}",
+    )
+
+
+def _check_temperament_diversity(sim: WorldSimulation) -> GateCheckResult:
+    temps = {p.temperament for p in sim.persons}
+    ok = len(temps) >= 4
+    return GateCheckResult(
+        check_id="B03",
+        category="behavioral",
+        title="Seller pricing temperament diversity",
+        passed=ok,
+        detail=f"distinct_temperaments={sorted(temps)}",
+    )
+
+
+def _check_bargain_emergence(sim: WorldSimulation) -> GateCheckResult:
+    disp = sim.db.query_price_dispersion()
+    bargains = int(disp["bargain_count"])
+    ok = bargains >= 1
+    return GateCheckResult(
+        check_id="B04",
+        category="behavioral",
+        title="Emergent bargain & fat-finger stall listings",
+        passed=ok,
+        detail=f"below_reference_listings={bargains}",
+    )
+
+
+def _check_loot_courtesy() -> GateCheckResult:
+    gmap = GameMap("loot_test", "Loot Test", 16, 16)
+    drop = gmap.drop_loot("copper_ore", 2, (8, 8), owner_char_id="char_owner", current_tick=10, owner_lock_ticks=80)
+    stolen_early = gmap.claim_ground_loot(drop.loot_id, "char_stranger", (8, 8), current_tick=30)
+    claimed_after_unlock = gmap.claim_ground_loot(drop.loot_id, "char_stranger", (8, 8), current_tick=95)
+    ok = (stolen_early is None) and (claimed_after_unlock is not None)
+    return GateCheckResult(
+        check_id="B05",
+        category="behavioral",
+        title="Ground loot owner lock window respected",
+        passed=ok,
+        detail=f"blocked_early={stolen_early is None}, allowed_unlocked={claimed_after_unlock is not None}",
+    )
+
+
+def _check_reaction_skew(sim: WorldSimulation) -> GateCheckResult:
+    rstats = sim.db.query_reaction_distribution()
+    med = rstats["median_ms"]
+    p95 = rstats["p95_ms"]
+    ok = med >= 200.0 and p95 >= med + 70.0
+    return GateCheckResult(
+        check_id="B06",
+        category="behavioral",
+        title="Right-skewed log-normal reaction distribution",
+        passed=ok,
+        detail=f"median_ms={med}, mean_ms={rstats['mean_ms']}, p95_ms={p95}",
+    )
+
+
+def _check_population_diversity(sim: WorldSimulation) -> GateCheckResult:
+    all_chars = [ch for p in sim.persons for ch in p.characters]
+    classes = {ch.char_class for ch in all_chars}
+    archetypes = {ch.archetype.archetype_id for ch in all_chars}
+    total_kills = sum(ch.kills for ch in all_chars)
+    total_harvests = sum(ch.nodes_harvested for ch in all_chars)
+    ok = len(classes) >= 5 and len(archetypes) >= 6 and total_kills > 0 and total_harvests > 0
+    return GateCheckResult(
+        check_id="B07",
+        category="behavioral",
+        title="Class, build archetype, combat, and gathering diversity",
+        passed=ok,
+        detail=f"classes={len(classes)}, archetypes={len(archetypes)}, kills={total_kills}, harvests={total_harvests}",
+    )
+
+
+def _check_gold_conservation(sim: WorldSimulation) -> GateCheckResult:
+    actual = sim.total_circulating_gold()
+    expected = sim.ledger.expected_circulating_gold()
+    diff = sim.ledger.discrepancy(actual)
+    ok = diff == 0 and actual > 0
+    return GateCheckResult(
+        check_id="E01",
+        category="economy",
+        title="Exact GoldLedger conservation across mints, sinks, vaults, and guilds",
+        passed=ok,
+        detail=f"actual={actual}, expected={expected}, discrepancy={diff}",
+    )
+
+
+def _check_dungeon_connectivity(seed: int) -> GateCheckResult:
+    all_connected = True
+    checked = 0
+    for idx, theme in enumerate(DungeonTheme):
+        dinst = generate_dungeon_instance(
+            instance_uid=f"gate_{theme.value}",
+            theme=theme,
+            difficulty=DungeonDifficulty.HEROIC,
+            seed=seed + idx * 31,
+            created_tick=0,
+            party_char_ids=["probe_c0"],
         )
-
-        # T06: Deterministic replay check.
-        if check_determinism:
-            twin = WorldSimulation(config=sim.config)
-            if "c_human_1" in sim.sessions:
-                twin.spawn_human_resident()
-            twin_sum = twin.run(ticks=sim.tick)
-            det_ok = twin_sum == sim.summary()
-            twin.db.close()
-            verdicts.append(GateVerdict("T06", "seed_determinism", det_ok, "identical" if det_ok else "diverged", "identical", f"seed={sim.config.seed}"))
-
-        return verdicts
+        checked += 1
+        if not dinst.verify_connectivity():
+            all_connected = False
+    return GateCheckResult(
+        check_id="D01",
+        category="dungeons",
+        title="Procedural dungeon room-lever-boss connectivity across all themes",
+        passed=all_connected and checked == len(DUNGEON_SPECS),
+        detail=f"themes_verified={checked}, all_connected={all_connected}",
+    )
 
 
-def run_gate(
-    population: int = 60,
-    ticks: int = 180,
-    seed: int = 42,
-    include_human_client: bool = True,
-    check_determinism: bool = True,
-    config_override: Optional[WorldConfig] = None,
-) -> Tuple[WorldSimulation, List[GateVerdict]]:
-    cfg = config_override or WorldConfig(seed=seed, population_size=population)
-    sim = WorldSimulation(config=cfg)
-    if include_human_client:
-        sim.spawn_human_resident()
-    sim.run(ticks=ticks)
-    verdicts = RealismGate().evaluate(sim, check_determinism=check_determinism)
-    return sim, verdicts
+def run_realism_gate(seed: int = 42, days: int = 7, population_size: int = 48) -> GateReport:
+    """Run a multi-day world simulation and evaluate all 15 QA gate checks."""
+    cfg = WorldConfig(
+        seed=seed,
+        population_size=population_size,
+        ticks_per_simulated_hour=36,
+    )
+    sim = WorldSimulation(cfg)
+    sim.run_days(max(7, int(days)))
+
+    results: List[GateCheckResult] = [
+        _check_minor_safety(sim),
+        _check_reaction_floor(sim),
+        _check_ask_price_isolation(),
+        _check_human_sovereignty(seed),
+        _check_los_occlusion(),
+        _check_activities_epistemic_ast(),
+        _check_seed_determinism(seed),
+        _check_presence_rhythm(sim),
+        _check_price_dispersion(sim),
+        _check_temperament_diversity(sim),
+        _check_bargain_emergence(sim),
+        _check_loot_courtesy(),
+        _check_reaction_skew(sim),
+        _check_population_diversity(sim),
+        _check_gold_conservation(sim),
+        _check_dungeon_connectivity(seed),
+    ]
+    sim.db.close()
+    return GateReport(results=results)

@@ -1,4 +1,4 @@
-"""Entry point for `python3 -m everfeld`."""
+"""Module entry point for `python3 -m everfeld`."""
 
 from __future__ import annotations
 

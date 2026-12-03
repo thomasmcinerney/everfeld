@@ -1,304 +1,576 @@
-"""World simulation coordinator: schedules, logins, screen snapshots, and tick loop."""
+"""Top-level Everfeld world simulation coordinator, schedules, mob ecology, and human hooks."""
 
 from __future__ import annotations
 
 import random
-from collections import deque
 from dataclasses import dataclass
-from typing import Any, Deque, Dict, List, Optional, Set, Tuple
+from typing import Dict, List, Mapping, Optional, Sequence, Tuple
 
 from everfeld.activities import (
+    STALL_TITLES_BY_TEMPERAMENT,
+    ActivityKind,
+    ChatEventRecord,
     OnlineSession,
-    choose_hunting_map,
-    compute_max_hp,
-    execute_bot_tick,
-    setup_vendor_stall,
+    build_stall_listings_for_resident,
+    choose_next_activity,
+    step_resident_session,
 )
-from everfeld.hands import ReactionRecord
-from everfeld.items import ITEM_CATALOG
-from everfeld.person import CharacterRecord, Person, generate_person
-from everfeld.stats import JobClass
+from everfeld.combat import (
+    distribute_kill_rewards,
+    resolve_mob_retaliation,
+    step_mob_ai_movement,
+    tick_mob_statuses,
+)
+from everfeld.dungeons import DungeonInstance
+from everfeld.economy import GoldLedger, MarketController, TownBank
+from everfeld.guilds import (
+    GuildRank,
+    GuildRegistry,
+    PartyRegistry,
+    default_party_role_for_class,
+)
+from everfeld.hands import HandController
+from everfeld.items import WEARABLE_SLOTS, EquipSlot
+from everfeld.person import (
+    OCCUPATION_CATALOG,
+    CharacterRecord,
+    PersonalityTraits,
+    Person,
+    _create_character_for_person,
+    generate_person,
+)
+from everfeld.knowledge import ResidentKnowledge
+from everfeld.stats import BUILD_ARCHETYPES, CharacterClass
 from everfeld.store import WorldDatabase
-from everfeld.world import (
-    Coord,
-    GameMap,
-    ScreenSnapshot,
-    VendorStall,
-    VisibleMob,
-    build_default_maps,
+from everfeld.world import Coord, GameMap, build_default_maps
+
+
+FOUNDING_GUILD_SPECS: Tuple[Tuple[str, str, str], ...] = (
+    ("g_vanguard", "Ironbound Vanguard", "IRON"),
+    ("g_concord", "Silverleaf Concord", "LEAF"),
+    ("g_delvers", "Ashen Delvers", "ASH"),
 )
 
 
 @dataclass(frozen=True)
 class WorldConfig:
     seed: int = 42
-    population_size: int = 60
-    xp_rate: float = 100.0
-    drop_rate: float = 20.0
-    screen_radius: int = 9
-    utc_hour: int = 20
-    is_weekend: bool = False
-    current_day: int = 12
+    population_size: int = 48
+    ticks_per_simulated_hour: int = 60
+    market_tax_rate: float = 0.03
+    bank_fee_rate: float = 0.01
+    db_path: str = ":memory:"
 
 
 class WorldSimulation:
-    """Runs both the slow Society/Director schedule layer and fast 100ms Map/Body ticks."""
+    """Deterministic multi-zone RPG world simulation with autonomous human-like residents."""
 
-    def __init__(self, config: Optional[WorldConfig] = None, db: Optional[WorldDatabase] = None) -> None:
+    def __init__(self, config: Optional[WorldConfig] = None) -> None:
         self.config = config or WorldConfig()
         self.rng = random.Random(self.config.seed)
-        self.db = db or WorldDatabase(":memory:")
-        self.maps: Dict[str, GameMap] = build_default_maps(self.rng)
-        self.persons: Dict[str, Person] = {}
-        self.characters: Dict[str, CharacterRecord] = {}
-        self.sessions: Dict[str, OnlineSession] = {}
-        self.stalls: Dict[str, VendorStall] = {}
         self.tick: int = 0
-        self.bot_actions_on_human: int = 0
-        self.offscreen_acquisitions: int = 0
-        self.event_feed: Deque[Tuple[int, str, str]] = deque(maxlen=40)
-        self.zeny_ledger: Dict[str, int] = {
-            "initial_seed": 0,
-            "npc_loot_sales": 0,
-            "npc_shop_sinks": 0,
-        }
+        self.sim_hours_elapsed: int = 0
 
-        self._seed_world()
+        self.db = WorldDatabase(self.config.db_path)
+        self.ledger = GoldLedger()
+        self.bank = TownBank(withdrawal_fee_rate=self.config.bank_fee_rate)
+        self.market = MarketController(market_tax_rate=self.config.market_tax_rate)
+        self.parties = PartyRegistry()
+        self.guilds = GuildRegistry()
+        self.maps: Dict[str, GameMap] = build_default_maps(self.rng)
+        self.dungeons: Dict[str, DungeonInstance] = {}
 
-    def _seed_world(self) -> None:
+        self.persons: List[Person] = []
+        self.persons_by_id: Dict[str, Person] = {}
+        self.chars_by_id: Dict[str, Tuple[Person, CharacterRecord]] = {}
+        self.online_sessions: Dict[str, OnlineSession] = {}  # keyed by char_id
+        self.online_person_ids: Dict[str, str] = {}  # person_id -> active char_id
+        self._flushed_sales_index: int = 0
+
+        self._bootstrap_population_and_guilds()
+        self._advance_hour_schedule()
+
+    def _bootstrap_population_and_guilds(self) -> None:
         for idx in range(self.config.population_size):
-            p = generate_person(idx, self.rng)
-            self.persons[p.person_id] = p
-            for c in p.characters:
-                # Starter earned-equivalent coin purse for consumables; tracked in ledger.
-                starter_coin = 2500 if not c.is_vendor_alt else 500
-                c.inventory.zeny += starter_coin
-                self.zeny_ledger["initial_seed"] += starter_coin
-                self.characters[c.char_id] = c
+            person = generate_person(idx, self.rng)
+            self._register_person(person)
 
-        # Place autotrade merchant stalls on Haven Vending Street first (online 24/7).
-        for p in self.persons.values():
-            for c in p.characters:
-                if c.is_vendor_alt and self.rng.random() < 0.75:
-                    stall = setup_vendor_stall(c, p, self.maps["haven"], self.stalls, self.config.current_day, self.rng)
-                    if stall is not None:
-                        m_hp = compute_max_hp(c)
-                        self.sessions[c.char_id] = OnlineSession(
-                            char=c,
-                            person=p,
-                            map_id="haven",
-                            pos=stall.pos,
-                            hp=m_hp,
-                            max_hp=m_hp,
-                            is_bot=True,
-                            is_autotrade=True,
-                            activity="vending",
-                        )
-
-        self._sync_schedule_logins()
-        self.db.sync_population(self.persons.values())
-        self.db.sync_stalls(self.stalls, {k: v.worth for k, v in ITEM_CATALOG.items()})
-
-    def spawn_human_resident(self, name: str = "Resident", map_id: str = "haven", pos: Optional[Coord] = None) -> OnlineSession:
-        """Connect a real client session (`is_bot=False`); simulated players must never act for it."""
-        spawn_pos = pos or self.maps[map_id].arrival_cell
-        sample_p = next(iter(self.persons.values()))
-        owner = Person(
-            person_id="p_human",
-            handle="resident_owner",
-            age=28,
-            occupation=sample_p.occupation,
-            tz_offset=-5,
-            connection_kind="metro_fiber",
-            base_ping_ms=20,
-            ping_jitter_ms=4,
-            traits=sample_p.traits,
-            pricing_temperament="round",
-            typing_wpm=70,
-            typo_rate=0.01,
-            fav_town_corner=spawn_pos,
-            multi_clienter=False,
-            knowledge=sample_p.knowledge,
+        # Found initial player guilds led by high-level sociable residents
+        candidates = sorted(
+            [p.active_character() for p in self.persons],
+            key=lambda c: (c.level, c.char_id),
+            reverse=True,
         )
-        rec = CharacterRecord(char_id="c_human_1", person_id="p_human", name=name, job=JobClass.VANGUARD, base_level=200, job_level=90)
-        self.persons[owner.person_id] = owner
-        self.characters[rec.char_id] = rec
-        sess = OnlineSession(
-            char=rec, person=owner, map_id=map_id, pos=spawn_pos,
-            hp=12000, max_hp=12000, is_bot=False, is_autotrade=False, activity="client_controlled",
-        )
-        self.sessions[rec.char_id] = sess
-        return sess
+        leaders = candidates[: len(FOUNDING_GUILD_SPECS)]
+        for (gid, gname, gtag), leader_char in zip(FOUNDING_GUILD_SPECS, leaders):
+            guild = self.guilds.create_guild(gid, gname, gtag, leader_char.char_id, tick=0)
+            if guild is not None and leader_char.gold >= 400:
+                seed_tithe = 300
+                leader_char.gold -= seed_tithe
+                guild.deposit_gold(leader_char.char_id, seed_tithe, tick=0)
 
-    def _sync_schedule_logins(self) -> None:
-        for p in self.persons.values():
-            if p.person_id == "p_human":
-                continue
-            main_char = p.characters[0]
-            already_on = main_char.char_id in self.sessions
-            avail = p.is_available_at_hour(self.config.utc_hour, self.config.is_weekend)
-            if not already_on and avail and self.rng.random() < (0.55 * p.engagement + 0.18):
-                # Enforce single active character per non-multi-client person (autotrade vendor excepted).
-                active_non_vend = [
-                    s for s in self.sessions.values()
-                    if s.person.person_id == p.person_id and not s.is_autotrade
-                ]
-                if active_non_vend and not p.multi_clienter:
+        # Enroll loyal/sociable residents across the founding guilds
+        guild_list = list(self.guilds.guilds.values())
+        if guild_list:
+            for idx, p in enumerate(self.persons):
+                ch = p.active_character()
+                if ch.char_id in self.guilds.char_to_guild:
                     continue
-                m_hp = compute_max_hp(main_char)
-                start_hunt = self.rng.random() < (0.62 + p.traits.competitiveness * 0.22)
-                start_map = choose_hunting_map(p, main_char, self.rng) if start_hunt else "haven"
-                start_pos = (
-                    self.rng.choice(self.maps[start_map].floor_cells)
-                    if start_map != "haven"
-                    else p.fav_town_corner
-                )
-                init_act = "hunting" if start_hunt else ("browsing" if self.rng.random() < 0.45 else "town_life")
-                # Non-round session durations (Section 3.5 anti-tell).
-                dur_ticks = self.rng.randint(183, 947)
-                self.sessions[main_char.char_id] = OnlineSession(
-                    char=main_char,
-                    person=p,
-                    map_id=start_map,
-                    pos=start_pos,
-                    hp=m_hp,
-                    max_hp=m_hp,
-                    is_bot=True,
-                    is_autotrade=False,
-                    activity=init_act,
-                    login_tick=self.tick,
-                    planned_logout_tick=self.tick + dur_ticks,
-                )
+                if p.traits.loyalty >= 0.38 or p.traits.sociability >= 0.42:
+                    target_g = guild_list[idx % len(guild_list)]
+                    leader_id = next(iter(target_g.roster.keys()))
+                    rank = GuildRank.OFFICER if ch.level >= 65 else GuildRank.MEMBER
+                    self.guilds.enroll_member(target_g.guild_id, leader_id, ch.char_id, tick=0, rank=rank)
 
-    def build_screen_snapshot(self, session: OnlineSession) -> ScreenSnapshot:
-        gmap = self.maps[session.map_id]
-        vis_cells = gmap.visible_from(session.pos, radius=self.config.screen_radius)
-        vis_mobs = tuple(
-            VisibleMob(
-                instance_id=m.instance_id,
-                mob_id=m.template.mob_id,
-                pos=m.pos,
-                health_band=m.health_band(),
-                engaged_others=bool(m.engaged_by - {session.char.char_id}),
-            )
-            for m in gmap.mobs.values()
-            if m.alive and m.pos in vis_cells
+        # Seed initial offline Market Row stalls from thrifty residents so Haven starts alive
+        haven = self.maps["haven"]
+        for p in self.persons:
+            if len(self.market.stalls_by_char) >= 12:
+                break
+            if p.wants_offline_stall():
+                ch = p.active_character()
+                cell = self.market.find_open_stall_cell(haven)
+                if cell is not None:
+                    listings = build_stall_listings_for_resident(p, ch, self.rng)
+                    title = self.rng.choice(STALL_TITLES_BY_TEMPERAMENT.get(p.temperament, ("Supply Stall",)))
+                    self.market.open_stall(
+                        char_id=ch.char_id,
+                        owner_name=ch.name,
+                        title=title,
+                        map_id="haven",
+                        pos=cell,
+                        listings=listings,
+                        inventory=ch.inventory,
+                        current_tick=0,
+                    )
+
+        self.db.sync_population(self.persons)
+
+    def _register_person(self, person: Person) -> None:
+        self.persons.append(person)
+        self.persons_by_id[person.person_id] = person
+        for ch in person.characters:
+            self.chars_by_id[ch.char_id] = (person, ch)
+            if ch.gold > 0:
+                self.ledger.record_mint("initial_seed", ch.gold)
+
+    def spawn_human_resident(
+        self,
+        handle: str,
+        char_class: CharacterClass = CharacterClass.WARRIOR,
+        level: int = 20,
+    ) -> Tuple[Person, CharacterRecord]:
+        """Spawn a human-controlled character that autonomous bot schedulers will NEVER touch."""
+        pid = f"human_{len(self.persons):03d}"
+        traits = PersonalityTraits.sample(self.rng)
+        person = Person(
+            person_id=pid,
+            handle=handle,
+            age=26,
+            is_minor=False,
+            occupation=OCCUPATION_CATALOG[2],
+            tz_offset_hours=0,
+            network_region="metro_fiber",
+            base_ping_ms=24,
+            ping_jitter_ms=4,
+            wpm=68,
+            typo_rate=0.0,
+            temperament="round",
+            traits=traits,
+            combat_skill=0.75,
+            economy_savvy=0.75,
+            knowledge=ResidentKnowledge(thrift_trait=0.5),
+            characters=[],
+            is_human_controlled=True,
         )
-        vis_drops = tuple(d for d in gmap.drops.values() if d.pos in vis_cells)
-        vis_stalls = tuple(
-            st for st in self.stalls.values()
-            if st.map_id == session.map_id and st.pos in vis_cells
+        char = _create_character_for_person(pid, 0, handle, level, traits, self.rng)
+        char.char_class = char_class
+        person.characters.append(char)
+        self._register_person(person)
+
+        hands = HandController(base_ping_ms=24, ping_jitter_ms=4, reaction_skill=0.75, wpm=68, typo_rate=0.0)
+        sess = OnlineSession(
+            person=person,
+            char=char,
+            hands=hands,
+            login_tick=self.tick,
+            planned_logout_tick=999_999_999,
+            activity=ActivityKind.SOCIAL_IDLE,
         )
-        others = tuple(
-            (s.char.char_id, s.pos, s.activity, s.sitting)
-            for cid, s in self.sessions.items()
-            if cid != session.char.char_id and s.map_id == session.map_id and s.pos in vis_cells
+        self.online_sessions[char.char_id] = sess
+        self.online_person_ids[person.person_id] = char.char_id
+        self.db.sync_population([person])
+        return person, char
+
+    def execute_human_move(self, char_id: str, dst_pos: Coord) -> bool:
+        """Explicitly move a human-controlled character to an adjacent walkable tile."""
+        sess = self.online_sessions.get(char_id)
+        if sess is None or not sess.person.is_human_controlled:
+            return False
+        gmap = self.maps.get(sess.char.map_id)
+        if gmap is None or not gmap.is_walkable(dst_pos):
+            return False
+        if max(abs(dst_pos[0] - sess.char.pos[0]), abs(dst_pos[1] - sess.char.pos[1])) > 1:
+            return False
+        sess.char.pos = dst_pos
+        return True
+
+    def _login_person(self, person: Person) -> None:
+        if person.person_id in self.online_person_ids or person.is_human_controlled:
+            return
+        # Occasional alt selection if person has multiple characters
+        if len(person.characters) > 1 and self.rng.random() < 0.22:
+            person.active_char_index = 1
+        else:
+            person.active_char_index = 0
+
+        ch = person.active_character()
+        if ch.char_id in self.market.stalls_by_char:
+            self.market.close_stall(ch.char_id, ch.inventory)
+
+        hands = HandController(
+            base_ping_ms=person.base_ping_ms,
+            ping_jitter_ms=person.ping_jitter_ms,
+            reaction_skill=person.combat_skill,
+            wpm=person.wpm,
+            typo_rate=person.typo_rate,
         )
-        return ScreenSnapshot(
+        duration_hours = self.rng.randint(1, 4)
+        sess = OnlineSession(
+            person=person,
+            char=ch,
+            hands=hands,
+            login_tick=self.tick,
+            planned_logout_tick=self.tick + duration_hours * self.config.ticks_per_simulated_hour,
+        )
+        sess.activity = choose_next_activity(sess, self.tick, self.rng)
+        self.online_sessions[ch.char_id] = sess
+        self.online_person_ids[person.person_id] = ch.char_id
+
+    def _logout_session(self, char_id: str) -> None:
+        sess = self.online_sessions.get(char_id)
+        if sess is None or sess.person.is_human_controlled:
+            return
+        person = sess.person
+        ch = sess.char
+
+        self.parties.leave_party(ch.char_id)
+        del self.online_sessions[char_id]
+        self.online_person_ids.pop(person.person_id, None)
+
+        # Return dungeon delvers cleanly to Haven on logout
+        if sess.active_dungeon_uid is not None or ch.map_id not in self.maps:
+            ch.map_id = "haven"
+            ch.pos = self.maps["haven"].spawn_point
+
+        if person.wants_offline_stall():
+            haven = self.maps["haven"]
+            ch.map_id = "haven"
+            cell = self.market.find_open_stall_cell(haven)
+            if cell is not None and len(self.market.stalls_by_char) < 18:
+                ch.pos = cell
+                listings = build_stall_listings_for_resident(person, ch, self.rng)
+                title = self.rng.choice(STALL_TITLES_BY_TEMPERAMENT.get(person.temperament, ("Supply Stall",)))
+                self.market.open_stall(
+                    char_id=ch.char_id,
+                    owner_name=ch.name,
+                    title=title,
+                    map_id="haven",
+                    pos=cell,
+                    listings=listings,
+                    inventory=ch.inventory,
+                    current_tick=self.tick,
+                )
+        else:
+            if ch.char_id in self.market.stalls_by_char:
+                self.market.close_stall(ch.char_id, ch.inventory)
+
+    def _matchmake_cooperative_parties(self) -> None:
+        """Group sociable online peers in the same zone or guild into 2..5 member parties."""
+        self.parties.disband_singletons()
+        unpartied = [
+            s
+            for s in self.online_sessions.values()
+            if not s.person.is_human_controlled
+            and s.person.traits.sociability >= 0.42
+            and self.parties.party_for(s.char.char_id) is None
+            and s.activity in {ActivityKind.HUNTING, ActivityKind.DUNGEON_DELVE}
+        ]
+        unpartied.sort(key=lambda s: (s.char.level, s.char.char_id))
+
+        idx = 0
+        while idx + 1 < len(unpartied):
+            leader_s = unpartied[idx]
+            partner_s = unpartied[idx + 1]
+            if abs(leader_s.char.level - partner_s.char.level) <= 16:
+                same_guild = (
+                    self.guilds.char_to_guild.get(leader_s.char.char_id) is not None
+                    and self.guilds.char_to_guild.get(leader_s.char.char_id)
+                    == self.guilds.char_to_guild.get(partner_s.char.char_id)
+                )
+                same_dest = leader_s.destination_map == partner_s.destination_map
+                if same_guild or same_dest:
+                    l_role = default_party_role_for_class(leader_s.char.char_class, leader_s.char.archetype.role)
+                    p_role = default_party_role_for_class(partner_s.char.char_class, partner_s.char.archetype.role)
+                    party = self.parties.create_party(leader_s.char.char_id, l_role, self.tick)
+                    if party is not None:
+                        self.parties.join_party(party.party_id, partner_s.char.char_id, p_role)
+                        partner_s.destination_map = leader_s.destination_map
+                        idx += 2
+                        continue
+            idx += 1
+
+    def _advance_hour_schedule(self) -> None:
+        utc_hour = self.sim_hours_elapsed % 24
+        day_of_week = (self.sim_hours_elapsed // 24) % 7
+        is_weekend = day_of_week in (5, 6)
+
+        # Expire finished sessions
+        for cid in list(self.online_sessions.keys()):
+            sess = self.online_sessions[cid]
+            if not sess.person.is_human_controlled and self.tick >= sess.planned_logout_tick:
+                self._logout_session(cid)
+
+        # Evaluate logins for offline simulated residents
+        for person in self.persons:
+            if person.is_human_controlled or person.person_id in self.online_person_ids:
+                continue
+            p_login = person.login_probability(utc_hour=utc_hour, is_weekend=is_weekend)
+            if self.rng.random() < p_login:
+                self._login_person(person)
+
+        # Decay unsold stall beliefs gently every few hours so stubborn/high asks adjust organically
+        if self.sim_hours_elapsed > 0 and self.sim_hours_elapsed % 4 == 0:
+            for cid, stall in list(self.market.stalls_by_char.items()):
+                if cid in self.chars_by_id:
+                    sp, sc = self.chars_by_id[cid]
+                    for lst in stall.listings:
+                        sp.knowledge.belief_for(lst.item_id, self.rng).record_unsold()
+
+        # Daily guild hall upkeep cycle
+        if self.sim_hours_elapsed > 0 and utc_hour == 0:
+            for guild in self.guilds.guilds.values():
+                paid = guild.process_daily_cycle(self.tick)
+                if paid > 0:
+                    self.ledger.record_sink("guild_upkeep", paid)
+
+        self._matchmake_cooperative_parties()
+
+        ai_online = sum(1 for s in self.online_sessions.values() if not s.person.is_human_controlled)
+        self.db.record_presence_sample(
             tick=self.tick,
-            map_id=session.map_id,
-            self_pos=session.pos,
-            visible_cells=tuple(sorted(vis_cells)),
-            mobs=vis_mobs,
-            drops=vis_drops,
-            stalls=vis_stalls,
-            other_chars=others,
+            sim_hour=self.sim_hours_elapsed,
+            utc_hour=utc_hour,
+            day_of_week=day_of_week,
+            is_weekend=is_weekend,
+            online_count=ai_online,
+            active_stalls=self.market.active_stall_count(),
         )
+        self.db.record_stall_snapshot(self.tick, self.market.stalls_by_char.values())
 
-    def _settle_vendor_escrow(self) -> None:
-        for key in [k for k in self.zeny_ledger if k.startswith("escrow_vendor_sales:")]:
-            amount = self.zeny_ledger.pop(key)
-            cid = key.split(":", 1)[1]
-            if cid in self.characters:
-                self.characters[cid].inventory.zeny += amount
+    def _step_zone_monsters_and_hazards(
+        self,
+        gmap: GameMap,
+        players_in_zone: Mapping[str, OnlineSession],
+        combat_events_sink: List[Tuple[int, str, str, str, int, bool]],
+    ) -> None:
+        gmap.step_environment_tick(self.tick, self.rng)
+        if not players_in_zone and not any(m.active_statuses for m in gmap.mobs.values()):
+            return
+
+        player_positions = {cid: s.char.pos for cid, s in players_in_zone.items()}
+
+        for mob in gmap.mobs.values():
+            if not mob.alive:
+                continue
+            killed_by_dot, dot_killer, dot_dmg = tick_mob_statuses(mob, self.tick)
+            if dot_dmg > 0 and dot_killer is not None:
+                combat_events_sink.append(
+                    (self.tick, dot_killer, f"mob:{mob.instance_id}", "status_dot", dot_dmg, killed_by_dot)
+                )
+            if killed_by_dot and dot_killer is not None:
+                _, bounty_g, _ = distribute_kill_rewards(
+                    mob=mob,
+                    killer_char_id=dot_killer,
+                    party_member_ids=[dot_killer],
+                    xp_multiplier=1.0,
+                    loot_multiplier=1.0,
+                    gmap=gmap,
+                    current_tick=self.tick,
+                    rng=self.rng,
+                )
+                if dot_killer in self.chars_by_id:
+                    kp, kc = self.chars_by_id[dot_killer]
+                    kc.gold += bounty_g
+                    self.ledger.record_mint("mob_bounties", bounty_g)
+                    kc.kills += 1
+                    kc.grant_experience(mob.template.base_xp, mob.template.mastery_xp, self.rng)
+                    kc.quest_journal.record_kill(mob.template.mob_id, 1)
+                    kp.knowledge.record_zone_combat_outcome(gmap.map_id, killed_mob=True, died=False)
+                continue
+
+            if not players_in_zone:
+                continue
+
+            target_cid = step_mob_ai_movement(self.tick, gmap, mob, player_positions, self.rng)
+            if target_cid is not None and target_cid in players_in_zone:
+                def_sess = players_in_zone[target_cid]
+                def_ch = def_sess.char
+                dist = max(abs(def_ch.pos[0] - mob.pos[0]), abs(def_ch.pos[1] - mob.pos[1]))
+                if dist <= mob.template.attack_range:
+                    gear_info = def_ch.inventory.aggregate_equipped_stats()
+                    aura_mods = def_ch.auras.aggregate_modifiers()
+                    dmg, _ = resolve_mob_retaliation(
+                        tick=self.tick,
+                        mob=mob,
+                        defender_char_id=def_ch.char_id,
+                        defender_level=def_ch.level,
+                        defender_derived=def_ch.derived_stats(),
+                        defender_stats=def_ch.stats,
+                        chill_ward=bool(gear_info["chill_ward"]),
+                        aura_damage_reduction_pct=aura_mods["damage_reduction_pct"],
+                        rng=self.rng,
+                    )
+                    if dmg > 0:
+                        def_ch.hp -= dmg
+                        if EquipSlot.ARMOR in def_ch.inventory.equipped and self.rng.random() < 0.12:
+                            def_ch.inventory.equipped[EquipSlot.ARMOR].apply_wear(1)
+                        if def_ch.hp <= 0:
+                            self._handle_character_defeat(def_sess, gmap.map_id)
+                            player_positions.pop(def_ch.char_id, None)
+
+    def _handle_character_defeat(self, session: OnlineSession, defeated_map_id: str) -> None:
+        ch = session.char
+        person = session.person
+        ch.deaths += 1
+        person.tilt = min(1.0, person.tilt + 0.18 * (0.5 + person.traits.tilt_sensitivity))
+        person.knowledge.record_zone_combat_outcome(defeated_map_id, killed_mob=False, died=True)
+
+        for eq in ch.inventory.equipped.values():
+            eq.apply_wear(4)
+
+        session.active_dungeon_uid = None
+        session.locked_mob_instance_id = None
+        session.waypoint_queue.clear()
+        ch.map_id = "haven"
+        ch.pos = self.maps["haven"].spawn_point
+        ch.full_restore()
+        session.activity = ActivityKind.TOWN_UPKEEP
+        session.activity_until_tick = self.tick + 180
 
     def step_tick(self) -> None:
-        for gm in self.maps.values():
-            gm.tick_respawns(self.tick, self.rng)
-
-        if self.tick > 0 and self.tick % 60 == 0:
-            # Logout expired sessions and admit newly available people.
-            expired = [
-                cid for cid, s in self.sessions.items()
-                if s.is_bot and not s.is_autotrade and self.tick >= s.planned_logout_tick
-            ]
-            for cid in expired:
-                self.sessions.pop(cid, None)
-            self._sync_schedule_logins()
-
-        occupied_by_map: Dict[str, Set[Coord]] = {mid: set() for mid in self.maps}
-        for s in self.sessions.values():
-            occupied_by_map[s.map_id].add(s.pos)
-
-        tick_reactions: List[ReactionRecord] = []
-        tick_chats: List[Tuple[int, str, str, str]] = []
-        tick_events: List[Tuple[int, str, str]] = []
-
-        for cid in sorted(self.sessions):
-            sess = self.sessions[cid]
-            if not sess.is_bot:
-                # Real human resident: verify scheduler never modifies its position or activity.
-                continue
-            prev_pos = sess.pos
-            prev_map = sess.map_id
-            snap = self.build_screen_snapshot(sess)
-            vis_mob_ids = {vm.instance_id for vm in snap.mobs}
-            execute_bot_tick(
-                session=sess,
-                snap=snap,
-                maps=self.maps,
-                stalls=self.stalls,
-                occupied_by_map=occupied_by_map,
-                current_day=self.config.current_day,
-                drop_rate_mult=self.config.drop_rate,
-                rng=self.rng,
-                reactions_out=tick_reactions,
-                chat_out=tick_chats,
-                zeny_ledger=self.zeny_ledger,
-                events_out=tick_events,
-            )
-            if sess.target_mob_id is not None and sess.stimulus_tick == self.tick:
-                if sess.target_mob_id not in vis_mob_ids:
-                    self.offscreen_acquisitions += 1
-            occupied_by_map[prev_map].discard(prev_pos)
-            occupied_by_map[sess.map_id].add(sess.pos)
-
-        self._settle_vendor_escrow()
-        self.event_feed.extend(tick_events)
-        self.db.record_reactions(tick_reactions)
-        self.db.record_chats(tick_chats)
+        """Advance the entire Everfeld world by one 100ms simulation tick."""
         self.tick += 1
 
-    def run(self, ticks: int = 180, census_interval: int = 30) -> Dict[str, Any]:
-        for _ in range(ticks):
+        reactions_batch: List[int] = []
+        combat_batch: List[Tuple[int, str, str, str, int, bool]] = []
+        quest_batch: List[Tuple[int, str, str, int]] = []
+        dungeon_batch: List[Tuple[int, str, str, str, bool]] = []
+        chat_batch: List[ChatEventRecord] = []
+
+        # 1. Group online sessions by map / dungeon for monster AI & retaliation
+        by_map: Dict[str, Dict[str, OnlineSession]] = {mid: {} for mid in self.maps}
+        by_dungeon: Dict[str, Dict[str, OnlineSession]] = {}
+        for cid, sess in self.online_sessions.items():
+            if sess.active_dungeon_uid and sess.active_dungeon_uid in self.dungeons:
+                by_dungeon.setdefault(sess.active_dungeon_uid, {})[cid] = sess
+            elif sess.char.map_id in by_map:
+                by_map[sess.char.map_id][cid] = sess
+
+        for mid, gmap in self.maps.items():
+            self._step_zone_monsters_and_hazards(gmap, by_map[mid], combat_batch)
+
+        for duid, dinst in list(self.dungeons.items()):
+            d_players = by_dungeon.get(duid, {})
+            if d_players:
+                self._step_zone_monsters_and_hazards(dinst.gmap, d_players, combat_batch)
+            elif dinst.completed or (self.tick - dinst.created_tick) > 900:
+                del self.dungeons[duid]
+
+        # 2. Step each online resident session in deterministic char_id order
+        for cid in sorted(self.online_sessions.keys()):
+            sess = self.online_sessions.get(cid)
+            if sess is not None:
+                step_resident_session(
+                    session=sess,
+                    maps=self.maps,
+                    dungeons=self.dungeons,
+                    market=self.market,
+                    bank=self.bank,
+                    parties=self.parties,
+                    guilds=self.guilds,
+                    online_by_char=self.online_sessions,
+                    chars_by_id=self.chars_by_id,
+                    ledger=self.ledger,
+                    current_tick=self.tick,
+                    rng=self.rng,
+                    reaction_sink=reactions_batch,
+                    combat_events_sink=combat_batch,
+                    quest_events_sink=quest_batch,
+                    dungeon_events_sink=dungeon_batch,
+                    chat_events_sink=chat_batch,
+                )
+
+        # 3. Flush new sales & telemetry to SQLite
+        if len(self.market.sales_history) > self._flushed_sales_index:
+            new_sales = self.market.sales_history[self._flushed_sales_index :]
+            self._flushed_sales_index = len(self.market.sales_history)
+            self.db.record_sales(new_sales)
+
+        self.db.record_telemetry_batch(
+            tick=self.tick,
+            reactions_ms=reactions_batch,
+            combat_events=combat_batch,
+            quest_events=quest_batch,
+            dungeon_events=dungeon_batch,
+            chat_events=chat_batch,
+        )
+
+        # 4. Hourly schedule boundary
+        if self.tick % self.config.ticks_per_simulated_hour == 0:
+            self.sim_hours_elapsed += 1
+            self._advance_hour_schedule()
+
+    def run_ticks(self, count: int) -> None:
+        for _ in range(max(0, int(count))):
             self.step_tick()
-            if self.tick % census_interval == 0 or self.tick == ticks:
-                rows = [
-                    (s.char.char_id, s.person.person_id, s.map_id, s.pos[0], s.pos[1], s.activity, s.is_bot, s.is_autotrade)
-                    for s in sorted(self.sessions.values(), key=lambda x: x.char.char_id)
-                ]
-                self.db.record_presence(self.tick, rows)
+        self.db.sync_population(self.persons)
 
-        self.db.sync_population(self.persons.values())
-        self.db.sync_stalls(self.stalls, {k: v.worth for k, v in ITEM_CATALOG.items()})
-        return self.summary()
+    def run_hours(self, hours: int) -> None:
+        self.run_ticks(max(0, int(hours)) * self.config.ticks_per_simulated_hour)
 
-    def total_character_zeny(self) -> int:
-        return sum(c.inventory.zeny for p in self.persons.values() if p.person_id != "p_human" for c in p.characters)
+    def run_days(self, days: int) -> None:
+        self.run_hours(max(0, int(days)) * 24)
 
-    def summary(self) -> Dict[str, Any]:
-        active_play = [s for s in self.sessions.values() if s.is_bot and not s.is_autotrade]
-        by_act: Dict[str, int] = {}
-        for s in active_play:
-            by_act[s.activity] = by_act.get(s.activity, 0) + 1
+    def total_circulating_gold(self) -> int:
+        wallet_sum = sum(ch.gold for p in self.persons for ch in p.characters)
+        vault_sum = self.bank.total_vault_gold()
+        guild_sum = self.guilds.total_treasury_gold()
+        return wallet_sum + vault_sum + guild_sum
+
+    def summary(self) -> Dict[str, object]:
+        all_chars = [ch for p in self.persons for ch in p.characters]
+        total_gold = self.total_circulating_gold()
         return {
             "seed": self.config.seed,
             "tick": self.tick,
-            "population": len([p for p in self.persons if p != "p_human"]),
-            "online_active": len(active_play),
-            "autotrade_stalls": len(self.stalls),
-            "activities": by_act,
-            "total_zeny": self.total_character_zeny(),
-            "reactions_logged": int(self.db.query_scalar("SELECT COUNT(*) FROM reactions")),
-            "chat_lines": int(self.db.query_scalar("SELECT COUNT(*) FROM chat_log")),
+            "sim_hours": self.sim_hours_elapsed,
+            "persons_total": len(self.persons),
+            "characters_total": len(all_chars),
+            "online_now": len(self.online_sessions),
+            "active_parties": len(self.parties.parties),
+            "guilds_total": len(self.guilds.guilds),
+            "active_stalls": self.market.active_stall_count(),
+            "market_sales_count": len(self.market.sales_history),
+            "total_kills": sum(c.kills for c in all_chars),
+            "total_deaths": sum(c.deaths for c in all_chars),
+            "dungeons_cleared": sum(c.dungeons_cleared for c in all_chars),
+            "items_crafted": sum(c.items_crafted for c in all_chars),
+            "nodes_harvested": sum(c.nodes_harvested for c in all_chars),
+            "quests_completed": sum(c.quest_journal.total_completed() for c in all_chars),
+            "circulating_gold": total_gold,
+            "gold_conserved": self.ledger.is_conserved(total_gold),
+            "presence_stats": self.db.query_presence_stats(),
+            "price_dispersion": self.db.query_price_dispersion(),
+            "reaction_stats": self.db.query_reaction_distribution(),
         }
